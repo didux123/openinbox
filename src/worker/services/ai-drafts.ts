@@ -2,8 +2,9 @@
 // OpenAI-compatible API) writes a reply, saved as a draft in the thread. Nothing is ever sent
 // automatically; a person reviews and sends the draft from the composer.
 //
-// Each inbound message gets one job. It is tried right after delivery (ctx.waitUntil), and the
-// minute cron retries jobs that failed or were cut short, up to MAX_ATTEMPTS.
+// Each inbound message gets one job, queued at delivery. The minute cron runs due jobs (an AI call
+// can take longer than an email handler may keep running), and retries failed or cut-short ones up
+// to MAX_ATTEMPTS. It stops starting new jobs after CRON_BUDGET_MS so the tick stays short.
 import Anthropic from '@anthropic-ai/sdk';
 import type { Env } from '../env';
 import type { SessionUser } from '../types';
@@ -58,6 +59,7 @@ const OPENAI_COMPATIBLE_BASE: Record<Exclude<AiProvider, 'anthropic'>, string> =
 export const MAX_ATTEMPTS = 3;
 const STALE_MS = 5 * 60_000; // a job "running" longer than this was cut short
 const RETRY_MS = 60_000;
+const CRON_BUDGET_MS = 30_000;
 const TIMEOUT_MS = 120_000;
 const MAX_HISTORY = 10;
 const MAX_CHARS_PER_MESSAGE = 8_000;
@@ -102,6 +104,9 @@ export async function enqueueAiDraft(env: Env, messageId: number, matchAddresses
   parsed.sort((a, b) => Number(b.senders.length > 0) - Number(a.senders.length > 0));
   const rule = parsed.find((r) => ruleApplies(r, p, matchAddresses));
   if (!rule) return false;
+  // Mail from any address of this instance (another mailbox, an alias) is internal.
+  const internal = await first<{ id: number }>(env.DB, 'SELECT id FROM addresses WHERE address = ?', normalizeAddress(p.from.address || ''));
+  if (internal) return false;
   const now = Date.now();
   await run(
     env.DB,
@@ -114,13 +119,10 @@ export async function enqueueAiDraft(env: Env, messageId: number, matchAddresses
   return true;
 }
 
-// Processes one job (right after delivery) or, without a message id, the jobs that are due.
-export async function processAiDrafts(env: Env, messageId?: number): Promise<void> {
+// Runs the jobs that are due: new ones at once, failed ones after RETRY_MS.
+export async function processAiDrafts(env: Env): Promise<void> {
   const now = Date.now();
-  let ids: number[];
-  if (messageId) {
-    ids = [messageId];
-  } else {
+  {
     await run(
       env.DB,
       `UPDATE ai_draft_jobs SET status = CASE WHEN attempts >= ? THEN 'failed' ELSE 'pending' END,
@@ -132,12 +134,14 @@ export async function processAiDrafts(env: Env, messageId?: number): Promise<voi
     );
     const due = await all<{ message_id: number }>(
       env.DB,
-      "SELECT message_id FROM ai_draft_jobs WHERE status = 'pending' AND updated_at <= ? ORDER BY created_at LIMIT 5",
+      "SELECT message_id FROM ai_draft_jobs WHERE status = 'pending' AND (attempts = 0 OR updated_at <= ?) ORDER BY created_at LIMIT 5",
       now - RETRY_MS,
     );
-    ids = due.map((d) => d.message_id);
+    for (const d of due) {
+      if (Date.now() - now > CRON_BUDGET_MS) break;
+      await runJob(env, d.message_id);
+    }
   }
-  for (const id of ids) await runJob(env, id);
 }
 
 async function runJob(env: Env, messageId: number): Promise<void> {
@@ -194,13 +198,20 @@ async function draftFor(env: Env, messageId: number, ruleId: number): Promise<nu
   );
   if (!m) throw new SkipDraft('The message was deleted.');
   if (m.folder === 'spam' || m.folder === 'trash') throw new SkipDraft(`The thread is in ${m.folder}.`);
-  // Someone already replied or started a reply, or a newer message will get its own draft.
+  // Someone replied after this message arrived or started their own draft, or a newer message will
+  // get its own draft. Ids are time-ordered by our clock, unlike the sender's Date header. Drafts
+  // written by this feature don't count, so a follow-up still gets a fresh draft, and neither do
+  // system mail such as vacation auto-replies (no sent_by).
   const later = await first<{ id: number }>(
     db,
-    "SELECT id FROM messages WHERE thread_id = ? AND id != ? AND ((direction = 'out' AND (status = 'draft' OR sent_at >= ?)) OR (direction = 'in' AND id > ?)) LIMIT 1",
+    `SELECT id FROM messages WHERE thread_id = ? AND id != ? AND (
+       (direction = 'out' AND sent_by IS NOT NULL AND status != 'draft' AND id > ?)
+       OR (direction = 'out' AND sent_by IS NOT NULL AND status = 'draft' AND id NOT IN (SELECT draft_id FROM ai_draft_jobs WHERE draft_id IS NOT NULL))
+       OR (direction = 'in' AND id > ?)
+     ) LIMIT 1`,
     m.thread_id,
     m.id,
-    m.sent_at,
+    m.id,
     m.id,
   );
   if (later) throw new SkipDraft('The thread already has a reply, a draft or a newer message.');
@@ -297,6 +308,8 @@ export function systemPrompt(rule: Pick<AiRule, 'prompt'>, mailbox: Address, fin
 }
 
 const clipText = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n[…]` : s);
+// A message body must not be able to close its <message> or <thread> tag and pose as our text.
+const neutralize = (s: string) => s.replace(/<(\/?)(message|thread)\b/gi, '‹$1$2');
 const attr = (s: string) => escapeHtml(s).replace(/\n/g, ' ');
 
 export function threadPrompt(ctx: ReplyContext): string {
@@ -304,7 +317,7 @@ export function threadPrompt(ctx: ReplyContext): string {
     const last = i === ctx.messages.length - 1;
     const sender = m.from.name ? `${m.from.name} <${m.from.address}>` : m.from.address;
     const kind = m.direction === 'in' ? 'received' : 'sent by us';
-    return `<message from="${attr(sender)}" date="${new Date(m.date).toISOString()}" type="${kind}"${last ? ' answer-this="true"' : ''}>\n${clipText(m.text.trim(), MAX_CHARS_PER_MESSAGE)}\n</message>`;
+    return `<message from="${attr(sender)}" date="${new Date(m.date).toISOString()}" type="${kind}"${last ? ' answer-this="true"' : ''}>\n${neutralize(clipText(m.text.trim(), MAX_CHARS_PER_MESSAGE))}\n</message>`;
   });
   return `<thread subject="${attr(ctx.subject)}">\n${parts.join('\n')}\n</thread>\n\nWrite the reply to the last message.`;
 }
@@ -330,17 +343,19 @@ export async function generateReply(rule: AiRule, ctx: ReplyContext): Promise<Ge
 }
 
 async function callAnthropic(rule: AiRule, system: string, user: string): Promise<string> {
-  const client = new Anthropic({ apiKey: rule.apiKey, baseURL: rule.baseUrl ?? undefined, timeout: TIMEOUT_MS, maxRetries: 1 });
+  const client = new Anthropic({ apiKey: rule.apiKey, baseURL: rule.baseUrl ?? undefined, timeout: TIMEOUT_MS, maxRetries: 0 });
   const params = { model: rule.model, max_tokens: MAX_OUTPUT_TOKENS, system, messages: [{ role: 'user' as const, content: user }] };
   try {
     if (FALLBACK_MODELS.has(rule.model)) {
       // If a safety classifier declines, the API retries on a fallback model in the same call.
       const r = await client.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' });
       if (r.stop_reason === 'refusal') throw new Error('The model declined to write this reply.');
+      if (r.stop_reason === 'max_tokens') throw new Error('The reply was cut off at the length limit.');
       return r.content.map((b) => (b.type === 'text' ? b.text : '')).join('');
     }
     const r = await client.messages.create(params);
     if (r.stop_reason === 'refusal') throw new Error('The model declined to write this reply.');
+    if (r.stop_reason === 'max_tokens') throw new Error('The reply was cut off at the length limit.');
     return r.content.map((b) => (b.type === 'text' ? b.text : '')).join('');
   } catch (e) {
     if (e instanceof Anthropic.AuthenticationError) throw new Error('Anthropic refused the API key.', { cause: e });
@@ -372,7 +387,9 @@ async function callOpenAiCompatible(rule: AiRule, provider: Exclude<AiProvider, 
     throw new Error(`API error ${res.status}${detail ? `: ${detail}` : ''}`);
   }
   const data = (await res.json()) as { choices?: { message?: { content?: string | null }; finish_reason?: string }[] };
-  return data.choices?.[0]?.message?.content ?? '';
+  const choice = data.choices?.[0];
+  if (choice?.finish_reason === 'length') throw new Error('The reply was cut off at the length limit.');
+  return choice?.message?.content ?? '';
 }
 
 function errorText(e: unknown): string {

@@ -34,10 +34,11 @@ export async function handleScheduled(controller: ScheduledController, env: Env)
   }
   await safely('queue', () => processQueue(env));
   await safely('snooze', () => wakeSnoozed(env.DB));
-  await safely('ai_drafts', () => processAiDrafts(env));
   const minute = new Date(controller.scheduledTime).getUTCMinutes();
   if (minute % 10 === 0) {
     await safely('unparsed', () => retryUnparsed(env));
     await safely('domains', () => refreshPendingDomains(env));
   }
+  // Last: AI calls are slow, so they never delay the jobs above.
+  await safely('ai_drafts', () => processAiDrafts(env));
 }

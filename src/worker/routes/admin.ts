@@ -79,7 +79,7 @@ import { listSuppressions, removeSuppression } from '../services/webhooks';
 import { retryMessage } from '../services/send';
 import { avatarFor, HOOK_COLUMNS, imageHash, recordResult, rowToHook, sendHook, type HookRow } from '../services/notify-webhooks';
 import { deleteBlobs } from '../services/threads';
-import { generateReply, recordRuleResult } from '../services/ai-drafts';
+import { generateReply } from '../services/ai-drafts';
 import { NO_REPLY } from '../services/autoreply';
 import { isValidAddress, normalizeAddress } from '../mail/address';
 import { Cloudflare, cfFromEnv, DEFAULT_CF_API } from '../cloudflare/client';
@@ -775,7 +775,20 @@ admin.get('/ai-drafts', async (c) => {
   );
 });
 
-async function aiRuleValues(c: Context<AppBindings>, r: AiDraftRuleInput, existingKey: string | null) {
+type SavedAiRule = { api_key: string; provider: string; base_url: string | null };
+
+// A saved key is only reused with the provider and API URL it was saved for, so an admin can't
+// send someone else's key to a server of their choosing.
+function reusableKey(r: Pick<AiDraftRuleInput, 'apiKey' | 'provider' | 'baseUrl'>, saved: SavedAiRule | null): string | null {
+  if (r.apiKey || !saved) return null;
+  if (saved.provider !== r.provider || (saved.base_url ?? null) !== (r.baseUrl ?? null)) {
+    throw badRequest('Enter the API key again when you change the provider or the API URL.');
+  }
+  return saved.api_key;
+}
+
+async function aiRuleValues(c: Context<AppBindings>, r: AiDraftRuleInput, saved: SavedAiRule | null) {
+  const existingKey = reusableKey(r, saved);
   if (!r.apiKey && !existingKey) throw badRequest('Enter an API key.');
   return [
     r.name,
@@ -811,12 +824,12 @@ admin.post('/ai-drafts', async (c) => {
 admin.put('/ai-drafts/:id', async (c) => {
   const id = intParam(c, 'id');
   const r = await body(c, aiDraftRuleSchema);
-  const existing = await first<{ api_key: string }>(c.env.DB, 'SELECT api_key FROM ai_draft_rules WHERE id = ?', id);
+  const existing = await first<SavedAiRule>(c.env.DB, 'SELECT api_key, provider, base_url FROM ai_draft_rules WHERE id = ?', id);
   if (!existing) throw notFound('Rule not found.');
   await run(
     c.env.DB,
     'UPDATE ai_draft_rules SET name = ?, addresses = ?, senders = ?, provider = ?, model = ?, base_url = ?, api_key = ?, prompt = ?, enabled = ? WHERE id = ?',
-    ...(await aiRuleValues(c, r, existing.api_key)),
+    ...(await aiRuleValues(c, r, existing)),
     id,
   );
   await audit(c.env.DB, { userId: currentUser(c).id, action: 'ai_drafts.updated', target: r.name || String(id), ip: clientIp(c) });
@@ -830,15 +843,17 @@ admin.delete('/ai-drafts/:id', async (c) => {
   return c.json({ ok: true });
 });
 
-// Writes a reply to a sample email with the given, possibly unsaved, settings. Nothing is saved
-// except the rule's last status. An empty key uses the saved one.
+// Writes a reply to a sample email with the given, possibly unsaved, settings. Nothing is saved,
+// not even the rule's status (the settings tested may differ from the saved ones). An empty key
+// uses the saved one, for the same provider and API URL only.
 admin.post('/ai-drafts/test', async (c) => {
   const r = await body(c, aiDraftTestSchema);
   const id = Number(c.req.query('id')) || 0;
   let apiKey = r.apiKey;
   if (!apiKey && id) {
-    const saved = await first<{ api_key: string }>(c.env.DB, 'SELECT api_key FROM ai_draft_rules WHERE id = ?', id);
-    if (saved) apiKey = await decrypt(c.env, saved.api_key);
+    const saved = await first<SavedAiRule>(c.env.DB, 'SELECT api_key, provider, base_url FROM ai_draft_rules WHERE id = ?', id);
+    const enc = reusableKey(r, saved);
+    if (enc) apiKey = await decrypt(c.env, enc);
   }
   if (!apiKey) throw badRequest('Enter an API key.');
   const mailbox = r.addresses.find((a) => !a.startsWith('@')) ?? currentUser(c).email;
@@ -852,11 +867,9 @@ admin.post('/ai-drafts/test', async (c) => {
         findRecipient: !isValidAddress(normalizeAddress(r.sample.from)) || NO_REPLY.test(normalizeAddress(r.sample.from)),
       },
     );
-    if (id) await recordRuleResult(c.env.DB, id, null);
     return c.json({ ok: true, reply, to, error: null });
   } catch (e) {
     const error = errorMessage(e);
-    if (id) await recordRuleResult(c.env.DB, id, error);
     return c.json({ ok: false, reply: null, to: null, error });
   }
 });

@@ -25,7 +25,7 @@ import { counterStmt, dailyStatStmt, inboundLogStmt, logInbound } from './stats'
 import { bumpState, type AutoReply } from './mailboxes';
 import { maybeAutoReply } from './autoreply';
 import { notifyWebhooks } from './notify-webhooks';
-import { enqueueAiDraft, processAiDrafts } from './ai-drafts';
+import { enqueueAiDraft } from './ai-drafts';
 
 export interface Recipient {
   mailboxId: number;
@@ -425,9 +425,7 @@ export async function ingest(c: Context, bytes: Uint8Array, o: IngestOptions): P
   }
   if (!spamReason && o.message && o.ctx && folder !== 'trash') {
     o.ctx.waitUntil(
-      enqueueAiDraft(env, messageId, [o.rcpt, o.recipient.address], p)
-        .then((queued) => (queued ? processAiDrafts(env, messageId) : undefined))
-        .catch((e) => logError('ai_draft.enqueue_failed', e)),
+      enqueueAiDraft(env, messageId, [o.rcpt, o.recipient.address], p).catch((e) => logError('ai_draft.enqueue_failed', e)),
     );
   }
   if (!spamReason && o.message) await sideEffects(c, o, mailboxId, threadId, p, actions);

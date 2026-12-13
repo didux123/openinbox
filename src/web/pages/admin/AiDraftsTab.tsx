@@ -147,7 +147,7 @@ function RuleDialog({ rule, onClose, onSaved }: { rule: Rule; onClose: () => voi
       {r[key].map((a) => (
         <span key={a} className="inline-flex h-6 items-center gap-1 rounded-full bg-primary-soft pr-1 pl-2.5 text-[12px] text-primary-text">
           {a}
-          <button type="button" aria-label={`Remove ${a}`} className="grid h-4 w-4 place-items-center rounded-full hover:bg-primary/15" onClick={() => setR({ ...r, [key]: r[key].filter((x) => x !== a) })}>
+          <button type="button" aria-label={`Remove ${a}`} className="grid h-4 w-4 place-items-center rounded-full hover:bg-primary/15" onClick={() => setR((cur) => ({ ...cur, [key]: cur[key].filter((x) => x !== a) }))}>
             <X className="h-3 w-3" />
           </button>
         </span>
