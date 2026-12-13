@@ -80,6 +80,8 @@ import { retryMessage } from '../services/send';
 import { avatarFor, HOOK_COLUMNS, imageHash, recordResult, rowToHook, sendHook, type HookRow } from '../services/notify-webhooks';
 import { deleteBlobs } from '../services/threads';
 import { generateReply, recordRuleResult } from '../services/ai-drafts';
+import { NO_REPLY } from '../services/autoreply';
+import { isValidAddress, normalizeAddress } from '../mail/address';
 import { Cloudflare, cfFromEnv, DEFAULT_CF_API } from '../cloudflare/client';
 import { checkPermissions, listZones, verifyToken } from '../cloudflare/token';
 import { createDestination, deleteDestination, disableRule, listDestinations, listRules } from '../cloudflare/email-routing';
@@ -719,7 +721,8 @@ interface AiRuleRow {
   id: number;
   name: string;
   addresses: string;
-  provider: 'anthropic' | 'openai';
+  senders: string;
+  provider: 'anthropic' | 'openai' | 'mistral';
   model: string;
   base_url: string | null;
   api_key: string;
@@ -743,7 +746,7 @@ async function keyHint(env: Env, enc: string): Promise<string> {
 admin.get('/ai-drafts', async (c) => {
   const rows = await all<AiRuleRow>(
     c.env.DB,
-    'SELECT id, name, addresses, provider, model, base_url, api_key, prompt, enabled, last_status, last_error, last_at FROM ai_draft_rules ORDER BY id',
+    'SELECT id, name, addresses, senders, provider, model, base_url, api_key, prompt, enabled, last_status, last_error, last_at FROM ai_draft_rules ORDER BY id',
   );
   const stats = await all<{ rule_id: number; status: string; n: number }>(
     c.env.DB,
@@ -756,6 +759,7 @@ admin.get('/ai-drafts', async (c) => {
         id: r.id,
         name: r.name,
         addresses: parseJson<string[]>(r.addresses, []),
+        senders: parseJson<string[]>(r.senders, []),
         provider: r.provider,
         model: r.model,
         baseUrl: r.base_url,
@@ -776,6 +780,7 @@ async function aiRuleValues(c: Context<AppBindings>, r: AiDraftRuleInput, existi
   return [
     r.name,
     JSON.stringify(r.addresses),
+    JSON.stringify(r.senders),
     r.provider,
     r.model,
     r.baseUrl,
@@ -792,8 +797,8 @@ admin.post('/ai-drafts', async (c) => {
   const id = newId();
   await run(
     c.env.DB,
-    `INSERT INTO ai_draft_rules (name, addresses, provider, model, base_url, api_key, prompt, enabled, id, created_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO ai_draft_rules (name, addresses, senders, provider, model, base_url, api_key, prompt, enabled, id, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ...(await aiRuleValues(c, r, null)),
     id,
     currentUser(c).id,
@@ -810,7 +815,7 @@ admin.put('/ai-drafts/:id', async (c) => {
   if (!existing) throw notFound('Rule not found.');
   await run(
     c.env.DB,
-    'UPDATE ai_draft_rules SET name = ?, addresses = ?, provider = ?, model = ?, base_url = ?, api_key = ?, prompt = ?, enabled = ? WHERE id = ?',
+    'UPDATE ai_draft_rules SET name = ?, addresses = ?, senders = ?, provider = ?, model = ?, base_url = ?, api_key = ?, prompt = ?, enabled = ? WHERE id = ?',
     ...(await aiRuleValues(c, r, existing.api_key)),
     id,
   );
@@ -838,20 +843,21 @@ admin.post('/ai-drafts/test', async (c) => {
   if (!apiKey) throw badRequest('Enter an API key.');
   const mailbox = r.addresses.find((a) => !a.startsWith('@')) ?? currentUser(c).email;
   try {
-    const reply = await generateReply(
+    const { reply, to } = await generateReply(
       { id, provider: r.provider, model: r.model, baseUrl: r.baseUrl, apiKey, prompt: r.prompt },
       {
         mailbox: { name: '', address: mailbox },
         subject: r.sample.subject || 'Question about my order',
         messages: [{ direction: 'in', from: { name: '', address: r.sample.from }, date: Date.now(), text: r.sample.body || 'Hello, I paid yesterday but I cannot find my download. Can you help?' }],
+        findRecipient: !isValidAddress(normalizeAddress(r.sample.from)) || NO_REPLY.test(normalizeAddress(r.sample.from)),
       },
     );
     if (id) await recordRuleResult(c.env.DB, id, null);
-    return c.json({ ok: true, reply, error: null });
+    return c.json({ ok: true, reply, to, error: null });
   } catch (e) {
     const error = errorMessage(e);
     if (id) await recordRuleResult(c.env.DB, id, error);
-    return c.json({ ok: false, reply: null, error });
+    return c.json({ ok: false, reply: null, to: null, error });
   }
 });
 

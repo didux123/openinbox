@@ -3,8 +3,9 @@
 CREATE TABLE ai_draft_rules (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL DEFAULT '',
-  addresses TEXT NOT NULL DEFAULT '[]',  -- JSON: addresses or @domains to match; empty = all mail
-  provider TEXT NOT NULL CHECK (provider IN ('anthropic', 'openai')),
+  addresses TEXT NOT NULL DEFAULT '[]',  -- JSON: recipient addresses or @domains to match; empty = all mail
+  senders TEXT NOT NULL DEFAULT '[]',    -- JSON: sender addresses or @domains; empty = any person (not automated mail)
+  provider TEXT NOT NULL CHECK (provider IN ('anthropic', 'openai', 'mistral')),
   model TEXT NOT NULL,
   base_url TEXT,                         -- optional API base (OpenAI-compatible services, proxies)
   api_key TEXT NOT NULL,                 -- encrypted

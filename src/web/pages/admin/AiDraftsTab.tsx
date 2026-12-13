@@ -13,12 +13,13 @@ import { Card, CardHeader, EmptyState, PageSpinner, StatusPill } from '../../com
 import { Dialog } from '../../components/ui/overlay';
 import { AddressPicker } from './WebhooksTab';
 
-type Provider = 'anthropic' | 'openai';
+type Provider = 'anthropic' | 'openai' | 'mistral';
 
 interface Rule {
   id?: number;
   name: string;
   addresses: string[];
+  senders: string[];
   provider: Provider;
   model: string;
   baseUrl: string | null;
@@ -35,7 +36,16 @@ interface Rule {
 const MODELS: Record<Provider, string[]> = {
   anthropic: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
   openai: [],
+  mistral: ['mistral-large-latest', 'mistral-medium-latest', 'mistral-small-latest'],
 };
+
+const DEFAULT_URL: Record<Provider, string> = {
+  anthropic: 'https://api.anthropic.com',
+  openai: 'https://api.openai.com/v1',
+  mistral: 'https://api.mistral.ai/v1',
+};
+
+const KEY_PLACEHOLDER: Record<Provider, string> = { anthropic: 'sk-ant-…', openai: 'sk-…', mistral: 'Mistral API key' };
 
 const PROMPT_PLACEHOLDER = `Example:
 You answer customer support email for our product.
@@ -43,7 +53,7 @@ Write in English, friendly and short.
 Refunds: once a track was processed we do not refund; offer to switch the yearly plan to monthly.
 Sign as "The team".`;
 
-const BLANK: Rule = { name: '', addresses: [], provider: 'anthropic', model: 'claude-opus-5-5', baseUrl: null, apiKey: '', prompt: '', enabled: true };
+const BLANK: Rule = { name: '', addresses: [], senders: [], provider: 'anthropic', model: 'claude-opus-5-5', baseUrl: null, apiKey: '', prompt: '', enabled: true };
 
 export function AiDraftsTab() {
   const q = useQuery({ queryKey: ['admin', 'ai-drafts'], queryFn: () => get<Rule[]>('/admin/ai-drafts') });
@@ -51,7 +61,7 @@ export function AiDraftsTab() {
   const { run } = useAction();
   if (q.isLoading) return <PageSpinner />;
   const rules = q.data ?? [];
-  const scope = (r: Rule) => (r.addresses.length ? r.addresses.join(', ') : 'All mail');
+  const scope = (r: Rule) => (r.addresses.length ? r.addresses.join(', ') : 'All mail') + (r.senders.length ? ` · from ${r.senders.join(', ')}` : '');
   const stats = (r: Rule) => {
     const s = r.last30Days ?? {};
     const parts = [s.done ? `${s.done} drafted` : '', s.failed ? `${s.failed} failed` : ''].filter(Boolean);
@@ -114,30 +124,43 @@ export function AiDraftsTab() {
 }
 
 function payloadOf(r: Rule) {
-  return { name: r.name, addresses: r.addresses, provider: r.provider, model: r.model, baseUrl: r.baseUrl || null, apiKey: r.apiKey, prompt: r.prompt, enabled: r.enabled };
+  return { name: r.name, addresses: r.addresses, senders: r.senders, provider: r.provider, model: r.model, baseUrl: r.baseUrl || null, apiKey: r.apiKey, prompt: r.prompt, enabled: r.enabled };
 }
 
 function RuleDialog({ rule, onClose, onSaved }: { rule: Rule; onClose: () => void; onSaved: () => void }) {
   const [r, setR] = useState<Rule>(rule);
   const [sample, setSample] = useState({ from: 'customer@example.com', subject: 'Question about my order', body: 'Hello, I paid yesterday but I cannot find my download. Can you help?' });
-  const [testReply, setTestReply] = useState<string | null>(null);
+  const [testReply, setTestReply] = useState<{ reply: string; to: string | null } | null>(null);
   const { run, busy } = useAction();
   const boxes = useQuery({ queryKey: ['admin', 'mailboxes'], queryFn: () => get<MailboxAdmin[]>('/admin/mailboxes') });
   const known = [...new Set((boxes.data ?? []).flatMap((b) => [b.address, ...b.aliases.map((a) => a.address)]))].sort();
   const domains = [...new Set(known.map((a) => `@${a.split('@')[1]}`))].sort();
   const hasKey = !!r.apiKey || !!rule.keyHint;
   const ready = !!r.model.trim() && hasKey;
-  const addAddress = (raw: string) => {
+  const addTo = (key: 'addresses' | 'senders') => (raw: string) => {
     const v = raw.trim().toLowerCase();
-    if (v) setR((cur) => ({ ...cur, addresses: [...new Set([...cur.addresses, v])] }));
+    if (v) setR((cur) => ({ ...cur, [key]: [...new Set([...cur[key], v])] }));
   };
+  const chips = (key: 'addresses' | 'senders', empty: string) => (
+    <div className="flex flex-wrap gap-1.5">
+      {r[key].length === 0 && <span className="text-[12.5px] text-muted">{empty}</span>}
+      {r[key].map((a) => (
+        <span key={a} className="inline-flex h-6 items-center gap-1 rounded-full bg-primary-soft pr-1 pl-2.5 text-[12px] text-primary-text">
+          {a}
+          <button type="button" aria-label={`Remove ${a}`} className="grid h-4 w-4 place-items-center rounded-full hover:bg-primary/15" onClick={() => setR({ ...r, [key]: r[key].filter((x) => x !== a) })}>
+            <X className="h-3 w-3" />
+          </button>
+        </span>
+      ))}
+    </div>
+  );
   const save = () => run('save', () => (r.id ? put(`/admin/ai-drafts/${r.id}`, payloadOf(r)) : post('/admin/ai-drafts', payloadOf(r))).then(onSaved), 'Rule saved');
   const test = () =>
     run('test', async () => {
       setTestReply(null);
-      const res = await post<{ ok: boolean; reply: string | null; error: string | null }>(`/admin/ai-drafts/test${r.id ? `?id=${r.id}` : ''}`, { ...payloadOf(r), sample });
+      const res = await post<{ ok: boolean; reply: string | null; to: string | null; error: string | null }>(`/admin/ai-drafts/test${r.id ? `?id=${r.id}` : ''}`, { ...payloadOf(r), sample });
       if (!res.ok) throw new Error(res.error ?? 'The test failed.');
-      setTestReply(res.reply);
+      setTestReply({ reply: res.reply ?? '', to: res.to });
     });
 
   return (
@@ -162,8 +185,9 @@ function RuleDialog({ rule, onClose, onSaved }: { rule: Rule; onClose: () => voi
           value={r.provider}
           onChange={(provider) => setR({ ...r, provider, model: MODELS[provider][0] ?? '', baseUrl: null })}
           options={[
-            { value: 'anthropic', label: 'Claude (Anthropic)', hint: 'Use an API key from console.anthropic.com.' },
-            { value: 'openai', label: 'OpenAI or compatible', hint: 'OpenAI, Mistral, OpenRouter or any chat completions API.' },
+            { value: 'anthropic', label: 'Claude', hint: 'API key from console.anthropic.com.' },
+            { value: 'mistral', label: 'Mistral', hint: 'API key from console.mistral.ai.' },
+            { value: 'openai', label: 'OpenAI or compatible', hint: 'OpenAI, OpenRouter or any chat completions API.' },
           ]}
         />
         <div className="grid gap-3 sm:grid-cols-2">
@@ -171,7 +195,7 @@ function RuleDialog({ rule, onClose, onSaved }: { rule: Rule; onClose: () => voi
             <Input value={r.name} onChange={(e) => setR({ ...r, name: e.target.value })} placeholder="Support replies" />
           </Field>
           <Field label="Model">
-            <Input value={r.model} onChange={(e) => setR({ ...r, model: e.target.value.trim() })} placeholder={r.provider === 'anthropic' ? 'claude-opus-5-5' : 'Model name'} list={`models-${r.provider}`} />
+            <Input value={r.model} onChange={(e) => setR({ ...r, model: e.target.value.trim() })} placeholder={MODELS[r.provider][0] ?? 'Model name'} list={`models-${r.provider}`} />
             <datalist id={`models-${r.provider}`}>
               {MODELS[r.provider].map((m) => (
                 <option key={m} value={m} />
@@ -179,28 +203,26 @@ function RuleDialog({ rule, onClose, onSaved }: { rule: Rule; onClose: () => voi
             </datalist>
           </Field>
           <Field label="API key" hint={rule.keyHint ? `Saved key ${rule.keyHint}. Leave empty to keep it.` : 'Stored encrypted. It is never shown again.'}>
-            <PasswordInput value={r.apiKey} onChange={(e) => setR({ ...r, apiKey: e.target.value.trim() })} placeholder={rule.keyHint ? 'Keep the saved key' : r.provider === 'anthropic' ? 'sk-ant-…' : 'sk-…'} autoComplete="off" />
+            <PasswordInput value={r.apiKey} onChange={(e) => setR({ ...r, apiKey: e.target.value.trim() })} placeholder={rule.keyHint ? 'Keep the saved key' : KEY_PLACEHOLDER[r.provider]} autoComplete="off" />
           </Field>
-          <Field label="API URL" hint={r.provider === 'anthropic' ? 'Optional. Leave empty for api.anthropic.com.' : 'Optional. Leave empty for api.openai.com/v1.'}>
-            <Input value={r.baseUrl ?? ''} onChange={(e) => setR({ ...r, baseUrl: e.target.value.trim() || null })} placeholder={r.provider === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'} />
+          <Field label="API URL" hint={`Optional. Leave empty for ${DEFAULT_URL[r.provider].replace('https://', '')}.`}>
+            <Input value={r.baseUrl ?? ''} onChange={(e) => setR({ ...r, baseUrl: e.target.value.trim() || null })} placeholder={DEFAULT_URL[r.provider]} />
           </Field>
         </div>
 
         <div className="space-y-3 rounded-lg border border-border p-4">
           <div className="text-[13px] font-medium">Draft replies for mail sent to</div>
-          <div className="flex flex-wrap gap-1.5">
-            {r.addresses.length === 0 && <span className="text-[12.5px] text-muted">Every address (leave empty for all mail)</span>}
-            {r.addresses.map((a) => (
-              <span key={a} className="inline-flex h-6 items-center gap-1 rounded-full bg-primary-soft pr-1 pl-2.5 text-[12px] text-primary-text">
-                {a}
-                <button type="button" aria-label={`Remove ${a}`} className="grid h-4 w-4 place-items-center rounded-full hover:bg-primary/15" onClick={() => setR({ ...r, addresses: r.addresses.filter((x) => x !== a) })}>
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
+          {chips('addresses', 'Every address (leave empty for all mail)')}
+          <AddressPicker known={known} domains={domains} chosen={r.addresses} onAdd={addTo('addresses')} />
+        </div>
+
+        <div className="space-y-3 rounded-lg border border-border p-4">
+          <div className="text-[13px] font-medium">Only for mail from</div>
+          {chips('senders', 'Any person (leave empty for every sender)')}
+          <AddressPicker known={[]} domains={[]} chosen={r.senders} onAdd={addTo('senders')} />
+          <div className="text-xs text-muted">
+            Newsletters, automated mail and no-reply senders get a draft only if you list them here. When the sender is a no-reply address (a contact form, for example), the AI looks for the person&apos;s address in the message and puts it in the draft.
           </div>
-          <AddressPicker known={known} domains={domains} chosen={r.addresses} onAdd={addAddress} />
-          <div className="text-xs text-muted">Newsletters, automated mail, no-reply senders and spam never get a draft.</div>
         </div>
 
         <Field label="Instructions" hint="What the AI should know and how it should answer: tone, language, your policies, how to sign.">
@@ -223,7 +245,12 @@ function RuleDialog({ rule, onClose, onSaved }: { rule: Rule; onClose: () => voi
           <Button variant="ghost" icon={<Wand2 className="h-4 w-4" />} loading={busy === 'test'} disabled={!ready} onClick={test}>
             Write a test reply
           </Button>
-          {testReply && <div className="rounded-md bg-surface-2 p-3 text-[13px] whitespace-pre-wrap">{testReply}</div>}
+          {testReply && (
+            <div className="rounded-md bg-surface-2 p-3 text-[13px] whitespace-pre-wrap">
+              {testReply.to && <div className="mb-2 text-xs text-muted">To: {testReply.to}</div>}
+              {testReply.reply}
+            </div>
+          )}
         </div>
       </div>
     </Dialog>

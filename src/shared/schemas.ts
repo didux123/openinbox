@@ -208,11 +208,12 @@ export const notifyWebhookSchema = z.object({
 });
 export type NotifyWebhookInput = z.infer<typeof notifyWebhookSchema>;
 
-export const AI_PROVIDERS = ['anthropic', 'openai'] as const;
+export const AI_PROVIDERS = ['anthropic', 'openai', 'mistral'] as const;
 
 export const aiDraftRuleSchema = z.object({
   name: z.string().trim().max(80).default(''),
   addresses: z.array(z.string().trim().toLowerCase().min(3).max(254).regex(/^[^\s@]*@[^\s@]+$/, 'Use a full address or @domain.')).max(50).default([]),
+  senders: z.array(z.string().trim().toLowerCase().min(3).max(254).regex(/^[^\s@]*@[^\s@]+$/, 'Use a full address or @domain.')).max(50).default([]),
   provider: z.enum(AI_PROVIDERS),
   model: z.string().trim().min(1, 'Enter a model.').max(100),
   baseUrl: z

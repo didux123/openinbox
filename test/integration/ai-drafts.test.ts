@@ -14,26 +14,29 @@ describe('AI drafts', () => {
   let admin: Client;
   let calls: Call[];
   let failWith: number | null;
+  let claudeText: string;
 
   beforeEach(async () => {
     useFakeApis();
     const fallback = vi.mocked(globalThis.fetch).getMockImplementation()!;
     calls = [];
     failWith = null;
+    claudeText = 'Hello Ann,\n\nYour download link is in your account.\n\nBest';
     vi.mocked(globalThis.fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(String(input), init);
-      if (req.url.startsWith('https://claude.test/') || req.url.startsWith('https://oai.test/')) {
+      if (req.url.startsWith('https://claude.test/') || req.url.startsWith('https://oai.test/') || req.url.startsWith('https://api.mistral.ai/')) {
         calls.push({ url: req.url, headers: new Headers(req.headers), body: await req.json() });
         if (failWith) return Response.json({ type: 'error', error: { type: 'api_error', message: 'boom' } }, { status: failWith });
-        if (req.url.startsWith('https://oai.test/')) {
-          return Response.json({ choices: [{ message: { role: 'assistant', content: 'Hi from OpenAI.' }, finish_reason: 'stop' }] });
+        if (!req.url.startsWith('https://claude.test/')) {
+          const who = req.url.includes('mistral') ? 'Mistral' : 'OpenAI';
+          return Response.json({ choices: [{ message: { role: 'assistant', content: `Hi from ${who}.` }, finish_reason: 'stop' }] });
         }
         return Response.json({
           id: 'msg_1',
           type: 'message',
           role: 'assistant',
           model: 'claude-opus-5-5',
-          content: [{ type: 'text', text: 'Hello Ann,\n\nYour download link is in your account.\n\nBest' }],
+          content: [{ type: 'text', text: claudeText }],
           stop_reason: 'end_turn',
           stop_sequence: null,
           usage: { input_tokens: 10, output_tokens: 10 },
@@ -115,6 +118,43 @@ describe('AI drafts', () => {
     expect(calls[0].headers.get('authorization')).toBe('Bearer sk-openai-abcd');
     const draft = (await threadOf('Hello')).messages.find((m: { status: string }) => m.status === 'draft');
     expect(draft.text).toContain('Hi from OpenAI.');
+  });
+
+  it('supports Mistral with its default API URL', async () => {
+    await admin.post('/api/admin/ai-drafts', { provider: 'mistral', model: 'mistral-large-latest', apiKey: 'mistral-key-wxyz' });
+    await deliver(email({ subject: 'Bonjour' }), { from: 'ann@sender.test', to: 'admin@example.com' });
+    expect(calls[0].url).toBe('https://api.mistral.ai/v1/chat/completions');
+    expect(calls[0].body.model).toBe('mistral-large-latest');
+    expect(calls[0].headers.get('authorization')).toBe('Bearer mistral-key-wxyz');
+    const draft = (await threadOf('Bonjour')).messages.find((m: { status: string }) => m.status === 'draft');
+    expect(draft.text).toContain('Hi from Mistral.');
+  });
+
+  it('answers a no-reply sender only when the rule names it, to the address found in the message', async () => {
+    await admin.post('/api/admin/ai-drafts', claudeRule({ name: 'Forms', senders: ['no-reply@forms.test'] }));
+    claudeText = 'To: bob@customer.test\n\nHello Bob,\n\nThanks for your message.';
+    await deliver(email({ subject: 'New contact form', from: 'Forms <no-reply@forms.test>', body: 'Name: Bob\nEmail: bob@customer.test\nMessage: Where is my file?' }), {
+      from: 'no-reply@forms.test',
+      to: 'admin@example.com',
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.system).toContain('"To: address"');
+    const draft = (await threadOf('New contact form')).messages.find((m: { status: string }) => m.status === 'draft');
+    expect(draft.to.map((a: { address: string }) => a.address)).toEqual(['bob@customer.test']);
+    expect(draft.text).toContain('Hello Bob,');
+    expect(draft.text).not.toContain('To:');
+
+    // A rule with senders ignores everyone else.
+    await deliver(email({ subject: 'From a person' }), { from: 'ann@sender.test', to: 'admin@example.com' });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('leaves the recipient empty when no address is found for a no-reply sender', async () => {
+    await admin.post('/api/admin/ai-drafts', claudeRule({ senders: ['@forms.test'] }));
+    claudeText = 'Hello,\n\nThanks for your message.';
+    await deliver(email({ subject: 'Form without email', from: 'no-reply@forms.test' }), { from: 'no-reply@forms.test', to: 'admin@example.com' });
+    const draft = (await threadOf('Form without email')).messages.find((m: { status: string }) => m.status === 'draft');
+    expect(draft.to).toEqual([]);
   });
 
   it('records failures and retries from the cron', async () => {
