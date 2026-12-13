@@ -9,7 +9,7 @@ import type { ParsedMessage } from './inbound';
 import { sendSystemReply } from './send';
 import { isValidAddress } from '../mail/address';
 
-const NO_REPLY = /^(no-?reply|do-?not-?reply|mailer-daemon|postmaster|bounce|bounces|notifications?)([+.-]|@)/i;
+export const NO_REPLY = /^(no-?reply|do-?not-?reply|mailer-daemon|postmaster|bounce|bounces|notifications?)([+.-]|@)/i;
 
 export function shouldAutoReply(reply: AutoReply, p: ParsedMessage, ownAddress: string, now = Date.now()): boolean {
   if (!reply.enabled) return false;

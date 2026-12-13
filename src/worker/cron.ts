@@ -4,6 +4,7 @@ import type { Env } from './env';
 import { loadSettings } from './db/settings';
 import { all } from './db/db';
 import { processQueue } from './services/send';
+import { processAiDrafts } from './services/ai-drafts';
 import { wakeSnoozed } from './services/threads';
 import { retryUnparsed } from './services/inbound';
 import { refreshPendingDomains } from './services/providers';
@@ -33,6 +34,7 @@ export async function handleScheduled(controller: ScheduledController, env: Env)
   }
   await safely('queue', () => processQueue(env));
   await safely('snooze', () => wakeSnoozed(env.DB));
+  await safely('ai_drafts', () => processAiDrafts(env));
   const minute = new Date(controller.scheduledTime).getUTCMinutes();
   if (minute % 10 === 0) {
     await safely('unparsed', () => retryUnparsed(env));

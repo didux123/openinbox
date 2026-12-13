@@ -317,7 +317,7 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Hook; onClose: () => 
 
 // Text field with suggestions: whole domains first, then known addresses. Free text is accepted
 // too, for catch-all addresses that no inbox lists.
-function AddressPicker({ known, domains, chosen, onAdd }: { known: string[]; domains: string[]; chosen: string[]; onAdd: (v: string) => void }) {
+export function AddressPicker({ known, domains, chosen, onAdd }: { known: string[]; domains: string[]; chosen: string[]; onAdd: (v: string) => void }) {
   const [draft, setDraft] = useState('');
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
