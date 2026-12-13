@@ -208,6 +208,39 @@ export const notifyWebhookSchema = z.object({
 });
 export type NotifyWebhookInput = z.infer<typeof notifyWebhookSchema>;
 
+export const AI_PROVIDERS = ['anthropic', 'openai', 'mistral'] as const;
+
+export const aiDraftRuleSchema = z.object({
+  name: z.string().trim().max(80).default(''),
+  addresses: z.array(z.string().trim().toLowerCase().min(3).max(254).regex(/^[^\s@]*@[^\s@]+$/, 'Use a full address or @domain.')).max(50).default([]),
+  senders: z.array(z.string().trim().toLowerCase().min(3).max(254).regex(/^[^\s@]*@[^\s@]+$/, 'Use a full address or @domain.')).max(50).default([]),
+  provider: z.enum(AI_PROVIDERS),
+  model: z.string().trim().min(1, 'Enter a model.').max(100),
+  baseUrl: z
+    .string()
+    .trim()
+    .url()
+    .max(500)
+    .refine((u) => u.startsWith('https://'), 'The API URL must start with https://.')
+    .nullable()
+    .default(null),
+  // Empty when editing keeps the saved key.
+  apiKey: z.string().trim().max(500).default(''),
+  prompt: z.string().max(20_000).default(''),
+  enabled: z.boolean().default(true),
+});
+export type AiDraftRuleInput = z.infer<typeof aiDraftRuleSchema>;
+
+export const aiDraftTestSchema = aiDraftRuleSchema.extend({
+  sample: z
+    .object({
+      from: z.string().trim().max(254).default('customer@example.com'),
+      subject: z.string().max(998).default(''),
+      body: z.string().max(20_000).default(''),
+    })
+    .default({ from: 'customer@example.com', subject: '', body: '' }),
+});
+
 export const noteSchema = z.object({ body: z.string().trim().min(1).max(5000) });
 export const blockSchema = z.object({ pattern: z.string().trim().min(3).max(254), mailboxId: id.nullable().optional() });
 export const destinationSchema = z.object({ email: z.string().trim().email().max(254) });

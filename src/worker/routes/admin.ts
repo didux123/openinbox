@@ -2,6 +2,7 @@
 // settings, logs and maintenance. Mounted behind requireAdmin.
 import { Hono, type Context } from 'hono';
 import type { AppBindings } from '../types';
+import type { Env } from '../env';
 import { body, intParam } from '../lib/validate';
 import {
   addDomainSchema,
@@ -22,6 +23,9 @@ import {
   updateUserSchema,
   notifyWebhookSchema,
   type NotifyWebhookInput,
+  aiDraftRuleSchema,
+  aiDraftTestSchema,
+  type AiDraftRuleInput,
 } from '../../shared/schemas';
 import { all, first, run } from '../db/db';
 import { loadSettings, saveSettings, type AppSettings } from '../db/settings';
@@ -75,6 +79,9 @@ import { listSuppressions, removeSuppression } from '../services/webhooks';
 import { retryMessage } from '../services/send';
 import { avatarFor, HOOK_COLUMNS, imageHash, recordResult, rowToHook, sendHook, type HookRow } from '../services/notify-webhooks';
 import { deleteBlobs } from '../services/threads';
+import { generateReply } from '../services/ai-drafts';
+import { NO_REPLY } from '../services/autoreply';
+import { isValidAddress, normalizeAddress } from '../mail/address';
 import { Cloudflare, cfFromEnv, DEFAULT_CF_API } from '../cloudflare/client';
 import { checkPermissions, listZones, verifyToken } from '../cloudflare/token';
 import { createDestination, deleteDestination, disableRule, listDestinations, listRules } from '../cloudflare/email-routing';
@@ -523,6 +530,11 @@ admin.post('/reencrypt', async (c) => {
     await run(db, 'UPDATE providers SET config = ?, webhook_secret = ? WHERE id = ?', await encrypt(env, await decrypt(env, p.config)), p.webhook_secret ? await encrypt(env, await decrypt(env, p.webhook_secret)) : null, p.id);
     count++;
   }
+  const aiRules = await all<{ id: number; api_key: string }>(db, 'SELECT id, api_key FROM ai_draft_rules');
+  for (const r of aiRules) {
+    await run(db, 'UPDATE ai_draft_rules SET api_key = ? WHERE id = ?', await encrypt(env, await decrypt(env, r.api_key)), r.id);
+    count++;
+  }
   const users = await all<{ id: number; totp_secret: string }>(db, 'SELECT id, totp_secret FROM users WHERE totp_secret IS NOT NULL');
   for (const u of users) {
     await run(db, 'UPDATE users SET totp_secret = ? WHERE id = ?', await encrypt(env, await decrypt(env, u.totp_secret)), u.id);
@@ -699,6 +711,167 @@ admin.post('/notify-webhooks/test', async (c) => {
   );
   if (id) await recordResult(c.env.DB, id, error);
   return c.json({ ok: !error, error });
+});
+
+// AI drafts (Mail flow → AI drafts) ------------------------------------------------------------------
+
+const MAX_AI_RULES = 20;
+
+interface AiRuleRow {
+  id: number;
+  name: string;
+  addresses: string;
+  senders: string;
+  provider: 'anthropic' | 'openai' | 'mistral';
+  model: string;
+  base_url: string | null;
+  api_key: string;
+  prompt: string;
+  enabled: number;
+  last_status: string | null;
+  last_error: string | null;
+  last_at: number | null;
+}
+
+// The key itself never leaves the server; the form shows its last four characters.
+async function keyHint(env: Env, enc: string): Promise<string> {
+  try {
+    const key = await decrypt(env, enc);
+    return key.length > 8 ? `…${key.slice(-4)}` : '…';
+  } catch {
+    return '';
+  }
+}
+
+admin.get('/ai-drafts', async (c) => {
+  const rows = await all<AiRuleRow>(
+    c.env.DB,
+    'SELECT id, name, addresses, senders, provider, model, base_url, api_key, prompt, enabled, last_status, last_error, last_at FROM ai_draft_rules ORDER BY id',
+  );
+  const stats = await all<{ rule_id: number; status: string; n: number }>(
+    c.env.DB,
+    'SELECT rule_id, status, COUNT(*) AS n FROM ai_draft_jobs WHERE created_at > ? GROUP BY rule_id, status',
+    Date.now() - 30 * 86_400_000,
+  );
+  return c.json(
+    await Promise.all(
+      rows.map(async (r) => ({
+        id: r.id,
+        name: r.name,
+        addresses: parseJson<string[]>(r.addresses, []),
+        senders: parseJson<string[]>(r.senders, []),
+        provider: r.provider,
+        model: r.model,
+        baseUrl: r.base_url,
+        keyHint: await keyHint(c.env, r.api_key),
+        prompt: r.prompt,
+        enabled: !!r.enabled,
+        lastStatus: r.last_status,
+        lastError: r.last_error,
+        lastAt: r.last_at,
+        last30Days: Object.fromEntries(stats.filter((s) => s.rule_id === r.id).map((s) => [s.status, s.n])),
+      })),
+    ),
+  );
+});
+
+type SavedAiRule = { api_key: string; provider: string; base_url: string | null };
+
+// A saved key is only reused with the provider and API URL it was saved for, so an admin can't
+// send someone else's key to a server of their choosing.
+function reusableKey(r: Pick<AiDraftRuleInput, 'apiKey' | 'provider' | 'baseUrl'>, saved: SavedAiRule | null): string | null {
+  if (r.apiKey || !saved) return null;
+  if (saved.provider !== r.provider || (saved.base_url ?? null) !== (r.baseUrl ?? null)) {
+    throw badRequest('Enter the API key again when you change the provider or the API URL.');
+  }
+  return saved.api_key;
+}
+
+async function aiRuleValues(c: Context<AppBindings>, r: AiDraftRuleInput, saved: SavedAiRule | null) {
+  const existingKey = reusableKey(r, saved);
+  if (!r.apiKey && !existingKey) throw badRequest('Enter an API key.');
+  return [
+    r.name,
+    JSON.stringify(r.addresses),
+    JSON.stringify(r.senders),
+    r.provider,
+    r.model,
+    r.baseUrl,
+    r.apiKey ? await encrypt(c.env, r.apiKey) : existingKey!,
+    r.prompt,
+    r.enabled ? 1 : 0,
+  ];
+}
+
+admin.post('/ai-drafts', async (c) => {
+  const r = await body(c, aiDraftRuleSchema);
+  const count = await first<{ n: number }>(c.env.DB, 'SELECT COUNT(*) AS n FROM ai_draft_rules');
+  if ((count?.n ?? 0) >= MAX_AI_RULES) throw badRequest(`You can have at most ${MAX_AI_RULES} AI draft rules.`);
+  const id = newId();
+  await run(
+    c.env.DB,
+    `INSERT INTO ai_draft_rules (name, addresses, senders, provider, model, base_url, api_key, prompt, enabled, id, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ...(await aiRuleValues(c, r, null)),
+    id,
+    currentUser(c).id,
+    Date.now(),
+  );
+  await audit(c.env.DB, { userId: currentUser(c).id, action: 'ai_drafts.created', target: r.name || r.provider, ip: clientIp(c) });
+  return c.json({ id });
+});
+
+admin.put('/ai-drafts/:id', async (c) => {
+  const id = intParam(c, 'id');
+  const r = await body(c, aiDraftRuleSchema);
+  const existing = await first<SavedAiRule>(c.env.DB, 'SELECT api_key, provider, base_url FROM ai_draft_rules WHERE id = ?', id);
+  if (!existing) throw notFound('Rule not found.');
+  await run(
+    c.env.DB,
+    'UPDATE ai_draft_rules SET name = ?, addresses = ?, senders = ?, provider = ?, model = ?, base_url = ?, api_key = ?, prompt = ?, enabled = ? WHERE id = ?',
+    ...(await aiRuleValues(c, r, existing)),
+    id,
+  );
+  await audit(c.env.DB, { userId: currentUser(c).id, action: 'ai_drafts.updated', target: r.name || String(id), ip: clientIp(c) });
+  return c.json({ ok: true });
+});
+
+admin.delete('/ai-drafts/:id', async (c) => {
+  const id = intParam(c, 'id');
+  await run(c.env.DB, 'DELETE FROM ai_draft_rules WHERE id = ?', id);
+  await audit(c.env.DB, { userId: currentUser(c).id, action: 'ai_drafts.deleted', target: String(id), ip: clientIp(c) });
+  return c.json({ ok: true });
+});
+
+// Writes a reply to a sample email with the given, possibly unsaved, settings. Nothing is saved,
+// not even the rule's status (the settings tested may differ from the saved ones). An empty key
+// uses the saved one, for the same provider and API URL only.
+admin.post('/ai-drafts/test', async (c) => {
+  const r = await body(c, aiDraftTestSchema);
+  const id = Number(c.req.query('id')) || 0;
+  let apiKey = r.apiKey;
+  if (!apiKey && id) {
+    const saved = await first<SavedAiRule>(c.env.DB, 'SELECT api_key, provider, base_url FROM ai_draft_rules WHERE id = ?', id);
+    const enc = reusableKey(r, saved);
+    if (enc) apiKey = await decrypt(c.env, enc);
+  }
+  if (!apiKey) throw badRequest('Enter an API key.');
+  const mailbox = r.addresses.find((a) => !a.startsWith('@')) ?? currentUser(c).email;
+  try {
+    const { reply, to } = await generateReply(
+      { id, provider: r.provider, model: r.model, baseUrl: r.baseUrl, apiKey, prompt: r.prompt },
+      {
+        mailbox: { name: '', address: mailbox },
+        subject: r.sample.subject || 'Question about my order',
+        messages: [{ direction: 'in', from: { name: '', address: r.sample.from }, date: Date.now(), text: r.sample.body || 'Hello, I paid yesterday but I cannot find my download. Can you help?' }],
+        findRecipient: !isValidAddress(normalizeAddress(r.sample.from)) || NO_REPLY.test(normalizeAddress(r.sample.from)),
+      },
+    );
+    return c.json({ ok: true, reply, to, error: null });
+  } catch (e) {
+    const error = errorMessage(e);
+    return c.json({ ok: false, reply: null, to: null, error });
+  }
 });
 
 admin.get('/suppressions', async (c) => c.json(await listSuppressions(c.env.DB)));

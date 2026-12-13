@@ -8,6 +8,7 @@ import { cn } from '../../lib/utils';
 import { Button } from '../../components/ui/button';
 import { Alert, Card, EmptyState, PageHeader, PageSpinner, Tabs, type Tone } from '../../components/ui/misc';
 import { WebhooksTab } from './WebhooksTab';
+import { AiDraftsTab } from './AiDraftsTab';
 
 interface InboundEntry {
   id: number;
@@ -73,7 +74,7 @@ function clock(ms: number): string {
 const grid = 'grid grid-cols-[64px_minmax(0,1fr)_88px] items-center gap-3.5 px-[18px] md:grid-cols-[76px_minmax(0,2.2fr)_minmax(0,1.6fr)_100px_minmax(0,1.4fr)]';
 
 export function MailFlowPage() {
-  const [tab, setTab] = useState<'inbound' | 'cloudflare' | 'failures' | 'webhooks'>('inbound');
+  const [tab, setTab] = useState<'inbound' | 'cloudflare' | 'failures' | 'webhooks' | 'ai'>('inbound');
   const [filter, setFilter] = useState('');
   const [status, setStatus] = useState('');
   const failures = useQuery({ queryKey: ['admin', 'failures'], queryFn: () => get<Failure[]>('/admin/failures') });
@@ -88,6 +89,7 @@ export function MailFlowPage() {
           { value: 'cloudflare', label: 'Cloudflare Email Routing' },
           { value: 'failures', label: 'Problems', count: failures.data?.length, tone: 'danger' },
           { value: 'webhooks', label: 'Webhooks' },
+          { value: 'ai', label: 'AI drafts' },
         ]}
       >
         {(tab === 'inbound' || tab === 'cloudflare') && (
@@ -111,6 +113,7 @@ export function MailFlowPage() {
       {tab === 'cloudflare' && <CloudflareLog filter={filter} />}
       {tab === 'failures' && <Failures data={failures.data} loading={failures.isLoading} />}
       {tab === 'webhooks' && <WebhooksTab />}
+      {tab === 'ai' && <AiDraftsTab />}
     </div>
   );
 }

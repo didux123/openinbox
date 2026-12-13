@@ -4,6 +4,7 @@ import type { Env } from './env';
 import { loadSettings } from './db/settings';
 import { all } from './db/db';
 import { processQueue } from './services/send';
+import { processAiDrafts } from './services/ai-drafts';
 import { wakeSnoozed } from './services/threads';
 import { retryUnparsed } from './services/inbound';
 import { refreshPendingDomains } from './services/providers';
@@ -38,4 +39,6 @@ export async function handleScheduled(controller: ScheduledController, env: Env)
     await safely('unparsed', () => retryUnparsed(env));
     await safely('domains', () => refreshPendingDomains(env));
   }
+  // Last: AI calls are slow, so they never delay the jobs above.
+  await safely('ai_drafts', () => processAiDrafts(env));
 }
