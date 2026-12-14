@@ -386,10 +386,21 @@ async function callOpenAiCompatible(rule: AiRule, provider: Exclude<AiProvider, 
     if (res.status === 401) throw new Error('The API refused the key.');
     throw new Error(`API error ${res.status}${detail ? `: ${detail}` : ''}`);
   }
-  const data = (await res.json()) as { choices?: { message?: { content?: string | null }; finish_reason?: string }[] };
+  const data = (await res.json()) as { choices?: { message?: { content?: MessageContent }; finish_reason?: string }[] };
   const choice = data.choices?.[0];
   if (choice?.finish_reason === 'length') throw new Error('The reply was cut off at the length limit.');
-  return choice?.message?.content ?? '';
+  return contentText(choice?.message?.content);
+}
+
+// Reasoning models (Mistral Large 4, which mistral-large-latest points to, always reasons) return
+// content as a list of chunks: `thinking` chunks hold the reasoning, `text` chunks the answer.
+// Only the text chunks belong in the draft.
+type MessageContent = string | null | { type?: string; text?: string }[];
+
+export function contentText(content: MessageContent | undefined): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((c) => (c && c.type === 'text' && typeof c.text === 'string' ? c.text : '')).join('');
 }
 
 function errorText(e: unknown): string {

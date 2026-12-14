@@ -30,8 +30,16 @@ describe('AI drafts', () => {
         calls.push({ url: req.url, headers: new Headers(req.headers), body: await req.json() });
         if (failWith) return Response.json({ type: 'error', error: { type: 'api_error', message: 'boom' } }, { status: failWith });
         if (!req.url.startsWith('https://claude.test/')) {
-          const who = req.url.includes('mistral') ? 'Mistral' : 'OpenAI';
-          return Response.json({ choices: [{ message: { role: 'assistant', content: `Hi from ${who}.` }, finish_reason: 'stop' }] });
+          if (req.url.includes('mistral')) {
+            // Mistral Large 4 always reasons: content is a list of thinking and text chunks.
+            const content = [
+              { type: 'thinking', thinking: [{ type: 'text', text: 'SECRET REASONING' }] },
+              { type: 'text', text: 'Hi from ' },
+              { type: 'text', text: 'Mistral.' },
+            ];
+            return Response.json({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] });
+          }
+          return Response.json({ choices: [{ message: { role: 'assistant', content: 'Hi from OpenAI.' }, finish_reason: 'stop' }] });
         }
         return Response.json({
           id: 'msg_1',
@@ -136,6 +144,7 @@ describe('AI drafts', () => {
     expect(calls[0].headers.get('authorization')).toBe('Bearer mistral-key-wxyz');
     const draft = (await threadOf('Bonjour')).messages.find((m: { status: string }) => m.status === 'draft');
     expect(draft.text).toContain('Hi from Mistral.');
+    expect(draft.text).not.toContain('SECRET REASONING');
   });
 
   it('answers a no-reply sender only when the rule names it, to the address found in the message', async () => {
